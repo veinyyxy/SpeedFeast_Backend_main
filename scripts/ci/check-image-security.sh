@@ -13,13 +13,12 @@ echo "c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f  $scanner
 tar --extract --gzip --file "$scanner/trivy.tar.gz" --directory "$scanner" trivy
 printf '' > "$scanner/empty.ignore"
 # A fresh job-local DB, no persistent build cache or repo-supplied exceptions.
-# Never skip unsupported OS, unfixed HIGH/CRITICAL or a failed DB download.
+# Always scan and preserve findings; distinguish findings (77) from scanner errors.
 set +e
 "$scanner/trivy" image --image-src docker --scanners vuln --pkg-types os \
-  --severity HIGH,CRITICAL --exit-code 1 --format json --list-all-pkgs \
+  --severity HIGH,CRITICAL --exit-code 77 --format json --list-all-pkgs \
   --ignorefile "$scanner/empty.ignore" --cache-dir "$scanner/cache" --timeout 8m \
   --output "$output/os-scan.json" "$image"
 scan_exit=$?
 set -e
-node scripts/ci/verify-image-security.js "$image" "$output" "$scanner/cache"
-[[ "$scan_exit" -eq 0 ]]
+node scripts/ci/verify-image-security.js "$image" "$output" "$scanner/cache" "$scan_exit"

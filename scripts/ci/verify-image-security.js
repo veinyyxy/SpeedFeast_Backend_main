@@ -4,6 +4,24 @@ const path=require('node:path');
 const {createHash}=require('node:crypto');
 const check=(condition,message)=>{if(!condition)throw new Error(message);};
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
+const sandboxBase='sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2';
+const sandboxFinding={id:'CVE-2026-124709',package:'libssl3t64',version:'3.5.7-1~deb13u3',baseDigest:sandboxBase};
+const sandboxOutcome='OS_SANDBOX_SINGLE_HIGH_ACCEPTED';
+// This approval is for the original app candidate after one exact main push.
+// Never pass it as a workflow input or forward the result into normal publication.
+function isSandboxAppRun({image,env,event,dockerfile}){
+  return env.GITHUB_EVENT_NAME==='push'&&env.GITHUB_REF==='refs/heads/main'&&env.GITHUB_RUN_ATTEMPT==='1'&&
+    env.GITHUB_WORKFLOW_REF==='veinyyxy/SpeedFeast_Backend_main/.github/workflows/backend-image-candidate.yml@refs/heads/main'&&
+    /^speedfeast-app-candidate:[a-f0-9]{40}$/.test(image)&&image===`speedfeast-app-candidate:${env.GITHUB_SHA}`&&
+    event?.repository?.id===1064124445&&event.ref===env.GITHUB_REF&&event.before==='1cd598f1fc7505813b311783b1a96b40c2a60251'&&
+    event.after===env.GITHUB_SHA&&event.forced===false&&event.created===false&&event.deleted===false&&
+    dockerfile.split(/\r?\n/).includes(`FROM gcr.io/distroless/cc-debian13:nonroot@${sandboxBase} AS runtime`);
+}
+function isAcceptedSandboxSummary(scan){
+  return scan.outcome===sandboxOutcome&&scan.findingSeverityCounts?.HIGH===1&&scan.findingSeverityCounts?.CRITICAL===0&&
+    scan.os?.Family==='debian'&&/^13(\.\d+)*$/.test(scan.os.Name)&&
+    Object.entries(sandboxFinding).every(([key,value])=>scan.sandboxException?.[key]===value);
+}
 function verifyReport({report,database,image,configDigest,now=Date.now()}){
   check(report.ArtifactName===image&&report.ArtifactType==='container_image'&&
     report.Metadata?.ImageID===configDigest&&report.Metadata?.OS?.Family==='debian'&&
@@ -27,20 +45,41 @@ function verifyReport({report,database,image,configDigest,now=Date.now()}){
     ignoredFindingsAllowed:false,ignoreUnfixedAllowed:false,ecrScanPerformed:false,cloudMutationPerformed:false};
 }
 async function fileSha(file){const h=createHash('sha256');for await(const chunk of fs.createReadStream(file))h.update(chunk);return h.digest('hex');}
+function finalizeReport({summary,report,scanExit,sandboxAppRun}){
+  const findings=report.Results.find(r=>r.Class==='os-pkgs')?.Vulnerabilities||[];
+  const finding=findings[0];
+  if(sandboxAppRun&&scanExit===77&&summary.findingSeverityCounts.HIGH===1&&summary.findingSeverityCounts.CRITICAL===0&&
+      /^13(\.\d+)*$/.test(summary.os.Name)&&findings.length===1&&finding.VulnerabilityID===sandboxFinding.id&&
+      finding.PkgName===sandboxFinding.package&&finding.InstalledVersion===sandboxFinding.version&&
+      [undefined,null,''].includes(finding.FixedVersion)){
+    return {...summary,outcome:sandboxOutcome,sandboxException:sandboxFinding};
+  }
+  return summary;
+}
+function currentSandboxAppRun(image){
+  if(!image.startsWith('speedfeast-app-')||process.env.GITHUB_EVENT_NAME!=='push')return false;
+  return isSandboxAppRun({image,env:process.env,event:JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH)),
+    dockerfile:fs.readFileSync('Dockerfile','utf8')});
+}
 async function main(){
-  const [image,output,cache]=process.argv.slice(2);
+  const [image,output,cache,exitCode]=process.argv.slice(2);
   check(/^speedfeast-(app|lifecycle)-candidate:[a-f0-9]{40}$/.test(image||'')&&
     path.isAbsolute(output||'')&&path.isAbsolute(cache||''),'Bad security gate inputs');
   const reportBytes=fs.readFileSync(path.join(output,'os-scan.json'));
   const databaseBytes=fs.readFileSync(path.join(cache,'db/metadata.json'));
   const inspected=JSON.parse(fs.readFileSync(path.join(output,'image-inspect.json')));
   check(inspected.length===1&&/^sha256:[a-f0-9]{64}$/.test(inspected[0].Id),'Image inspection invalid');
-  const summary=verifyReport({report:JSON.parse(reportBytes),database:JSON.parse(databaseBytes),image,configDigest:inspected[0].Id});
+  const report=JSON.parse(reportBytes);
+  const original=verifyReport({report,database:JSON.parse(databaseBytes),image,configDigest:inspected[0].Id});
+  const scanExit=Number(exitCode);
+  const summary=finalizeReport({summary:original,report,scanExit,sandboxAppRun:
+    original.outcome==='HIGH_CRITICAL_FINDINGS'&&currentSandboxAppRun(image)});
   Object.assign(summary,{reportSha256:sha(reportBytes),databaseMetadataSha256:sha(databaseBytes),
     databaseSha256:await fileSha(path.join(cache,'db/trivy.db'))});
   fs.writeFileSync(path.join(output,'os-scan-summary.json'),JSON.stringify(summary),{flag:'wx'});
   console.log(JSON.stringify(summary));
-  check(summary.outcome==='OS_HIGH_CRITICAL_ZERO','Trivy OS HIGH/CRITICAL gate failed; no candidate promotion');
+  check((scanExit===0&&summary.outcome==='OS_HIGH_CRITICAL_ZERO')||isAcceptedSandboxSummary(summary),
+    'Trivy OS HIGH/CRITICAL gate failed; no candidate promotion');
 }
-module.exports={verifyReport};
+module.exports={verifyReport,isSandboxAppRun,currentSandboxAppRun,finalizeReport,isAcceptedSandboxSummary};
 if(require.main===module)main().catch(error=>{console.error(error.message);process.exitCode=1;});

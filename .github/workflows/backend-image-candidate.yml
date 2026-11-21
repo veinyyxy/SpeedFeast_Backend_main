@@ -128,6 +128,7 @@ jobs:
         run: bash scripts/ci/check-image-security.sh "speedfeast-$CANDIDATE_KIND-candidate:$GITHUB_SHA" "$RUNNER_TEMP/candidate-$CANDIDATE_KIND"
 
       - name: Record the exact checked and scanned image
+        id: record
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
         run: node scripts/ci/record-image-candidate.js "$CANDIDATE_KIND" "$RUNNER_TEMP/candidate-$CANDIDATE_KIND"
@@ -159,7 +160,7 @@ jobs:
       - name: Retain promotion candidate and small receipts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: checked-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.record.outputs.artifact-prefix }}-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/candidate-${{ matrix.kind }}/image.tar.gz
             ${{ runner.temp }}/candidate-${{ matrix.kind }}/candidate-receipt.json

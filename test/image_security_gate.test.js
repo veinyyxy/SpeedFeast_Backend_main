@@ -1,7 +1,7 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
-const {verifyReport}=require('../scripts/ci/verify-image-security');
+const {verifyReport,isSandboxAppRun,finalizeReport,isAcceptedSandboxSummary}=require('../scripts/ci/verify-image-security');
 const image='speedfeast-lifecycle-candidate:'+'a'.repeat(40);
 const digest='sha256:'+'b'.repeat(64);
 const now=Date.parse('2026-10-07T18:00:00Z');
@@ -28,6 +28,38 @@ test('an available zlib fix does not excuse either HIGH finding in an old image'
     FixedVersion:'1:1.3.dfsg+really1.3.1-1+deb13u1'}));
   const result=verifyReport(s);assert.equal(result.outcome,'HIGH_CRITICAL_FINDINGS');
   assert.deepEqual(result.findingSeverityCounts,{HIGH:2,CRITICAL:0});
+});
+test('only the original app push accepts exactly the recorded Sandbox HIGH, never scanner failure',()=>{
+  const commit='d'.repeat(40), appImage='speedfeast-app-candidate:'+commit;
+  const env={GITHUB_EVENT_NAME:'push',GITHUB_REF:'refs/heads/main',GITHUB_RUN_ATTEMPT:'1',GITHUB_SHA:commit,
+    GITHUB_WORKFLOW_REF:'veinyyxy/SpeedFeast_Backend_main/.github/workflows/backend-image-candidate.yml@refs/heads/main'};
+  const event={repository:{id:1064124445},ref:env.GITHUB_REF,before:'1cd598f1fc7505813b311783b1a96b40c2a60251',
+    after:commit,forced:false,created:false,deleted:false};
+  const dockerfile=fs.readFileSync('Dockerfile','utf8');
+  const context={image:appImage,env,event,dockerfile};
+  assert.equal(isSandboxAppRun(context),true);
+  for(const contextOverride of [
+    {image},{env:{...env,GITHUB_EVENT_NAME:'workflow_dispatch'}},{env:{...env,GITHUB_RUN_ATTEMPT:'2'}},
+    {event:{...event,forced:true}},{event:{...event,before:commit}},{event:{...event,repository:{id:123}}},
+    {dockerfile:dockerfile.replace('cb87acc5','db87acc5')},
+  ])assert.equal(isSandboxAppRun({...context,...contextOverride}),false);
+  const known={Severity:'HIGH',VulnerabilityID:'CVE-2026-124709',PkgName:'libssl3t64',InstalledVersion:'3.5.7-1~deb13u3'};
+  function decide(findings,scanExit=77,sandboxAppRun=true){
+    const input=sample();input.image=input.report.ArtifactName=appImage;
+    input.report.Results[0].Vulnerabilities=findings;
+    return finalizeReport({summary:verifyReport(input),report:input.report,scanExit,sandboxAppRun});
+  }
+  const accepted=decide([known]);
+  assert.equal(isAcceptedSandboxSummary(accepted),true);
+  assert.deepEqual(accepted.findingSeverityCounts,{HIGH:1,CRITICAL:0});
+  assert.equal(accepted.ignoredFindingsAllowed,false);
+  for(const result of [
+    decide([known],1),decide([known],0),decide([known],77,false),
+    decide([known,known]),decide([{...known,Severity:'CRITICAL'}]),
+    decide([{...known,VulnerabilityID:'CVE-2026-76844'}]),decide([{...known,InstalledVersion:'3.5.9-1~deb13u1'}]),
+    decide([{...known,FixedVersion:'3.5.10'}]),
+  ])assert.equal(result.outcome,'HIGH_CRITICAL_FINDINGS');
+  assert.equal(decide([],0).outcome,'OS_HIGH_CRITICAL_ZERO');
 });
 test('scanner uses pinned binary and cannot consume repository exceptions or contact ECR',()=>{
   const source=fs.readFileSync('scripts/ci/check-image-security.sh','utf8');
