@@ -481,19 +481,54 @@ router.get('/payments/status', async (req, res) => {
 
 router.post('/payments/webhook/stripe', async (req, res) => {
   const provider = getPaymentProvider('stripe');
-  const client = await pool.connect();
+  let client;
+  let transactionOpen = false;
 
   try {
     const event = provider.parseWebhookEvent(req);
-    await client.query('BEGIN');
-
     const update = provider.paymentUpdateFromEvent(event);
+    const referenceColumn = update?.provider_session_id
+      ? 'provider_session_id'
+      : 'provider_payment_id';
+    const reference = update?.[referenceColumn];
+    if (typeof reference !== 'string' || !reference || reference.length > 160 ||
+        (update.payment_id != null && typeof update.payment_id !== 'string') ||
+        (update.order_id != null && typeof update.order_id !== 'string')) {
+      return res.status(200).json({ received: true });
+    }
+
+    client = await pool.connect();
+    await client.query('BEGIN');
+    transactionOpen = true;
+
+    // A valid signature authenticates this Stripe account, not this tenant's
+    // payment. Match the stored provider reference before issuing any DML.
+    const match = await client.query(
+      `
+        SELECT payment_id
+        FROM public.payments
+        WHERE provider = 'stripe'
+          AND ${referenceColumn} = $1
+          AND ($2::text IS NULL OR payment_id::text = lower($2::text))
+          AND ($3::text IS NULL OR order_id::text = lower($3::text))
+        LIMIT 2
+        FOR UPDATE
+      `,
+      [reference, update.payment_id, update.order_id]
+    );
+    if (match.rows.length !== 1) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      return res.status(200).json({ received: true });
+    }
+
     const payment = await markPaymentFromProviderUpdate(
       client,
       'stripe',
-      update,
+      { ...update, payment_id: match.rows[0].payment_id },
       event
     );
+    if (!payment) throw new Error('Stripe webhook payment changed during transaction.');
 
     await client.query(
       `
@@ -508,22 +543,17 @@ router.post('/payments/webhook/stripe', async (req, res) => {
           processed_at
         )
         VALUES (
-          COALESCE(
-            $1::uuid,
-            (SELECT store_id FROM public."Order" WHERE order_id = $5::uuid),
-            public.default_store_id()
-          ),
-          $2, $3, $4, $5, $6, $7::jsonb, now()
+          $1::uuid, $2, $3, $4, $5, $6, $7::jsonb, now()
         )
         ON CONFLICT (provider, provider_event_id) DO NOTHING
       `,
       [
-        payment?.store_id || null,
+        payment.store_id,
         'stripe',
         event.id || '',
         event.type || '',
-        payment?.order_id || update?.order_id || null,
-        payment?.payment_id || update?.payment_id || null,
+        payment.order_id,
+        payment.payment_id,
         JSON.stringify(event),
       ]
     );
@@ -531,6 +561,7 @@ router.post('/payments/webhook/stripe', async (req, res) => {
     const merchantNotificationId = payment?.merchant_notification_id || null;
 
     await client.query('COMMIT');
+    transactionOpen = false;
     if (merchantNotificationId) {
       sendMerchantNotificationInBackground(merchantNotificationId);
     }
@@ -539,14 +570,14 @@ router.post('/payments/webhook/stripe', async (req, res) => {
     );
     return res.status(200).json({ received: true });
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (transactionOpen) await client.query('ROLLBACK');
     console.error('Error processing Stripe webhook:', err);
     return res.status(err.statusCode || 500).json({
       success: false,
       error: err.message || 'Internal server error',
     });
   } finally {
-    client.release();
+    client?.release();
   }
 });
 
