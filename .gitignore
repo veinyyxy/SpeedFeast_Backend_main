@@ -20,3 +20,4 @@ migration-artifacts/
 *.dump
 *.backup
 *.manifest.json
+.vscode/settings.json
