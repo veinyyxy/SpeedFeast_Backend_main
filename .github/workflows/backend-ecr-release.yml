@@ -1,0 +1,133 @@
+name: Release tenant image to ECR
+
+on:
+  push:
+    branches: ['**']
+
+permissions: {}
+
+jobs:
+  release:
+    if: >-
+      github.repository_id == '1064124445' && github.run_attempt == '1' && github.event.deleted == false &&
+      github.ref_name == (vars.ECR_RELEASE_BRANCH || 'main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    environment: techlong-sandbox-ecr-publish
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - name: Check out the approved source commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify the configured branch, role, and owner approval
+        env:
+          ECR_RELEASE_BRANCH: ${{ vars.ECR_RELEASE_BRANCH || 'main' }}
+          ECR_RELEASE_ROLE_ARN: ${{ vars.ECR_RELEASE_ROLE_ARN }}
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/ecr-branch-release.mjs guard tenant
+
+      - name: Select first-main proof or publish path
+        id: release_mode
+        shell: bash
+        env:
+          ECR_PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          [[ "$ECR_PUSH_BEFORE" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_REF" == refs/heads/main && "$ECR_PUSH_BEFORE" == 'ae6c2a529ecb01640a38942f116d13e9937282e6' ]]; then
+            printf "mode=oidc-proof\n" >> "$GITHUB_OUTPUT"
+          else
+            printf "mode=publish\n" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Verify signed GitHub OIDC source
+        if: steps.release_mode.outputs.mode == 'oidc-proof'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence=$(node .github/scripts/ecr-branch-oidc-proof.mjs tenant)
+          printf '::notice file=.github/workflows/backend-ecr-release.yml,line=1,title=T42 ECR OIDC proof::%s\n' "$evidence"
+
+      - name: Build and strictly scan one linux/amd64 image
+        if: steps.release_mode.outputs.mode == 'publish'
+        id: candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          stage="$RUNNER_TEMP/tenant-ecr-release"
+          source="$stage/source"
+          scan="$stage/scan"
+          mkdir "$stage" "$source" "$scan"
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar "$GITHUB_SHA" | tar -xf - -C "$source"
+          image="speedfeast-app-candidate:$GITHUB_SHA"
+          docker build --platform linux/amd64 --file "$source/Dockerfile" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" "$source"
+          image_id=$(docker image inspect --format '{{.Id}}' "$image")
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          (
+            cd "$source"
+            bash scripts/ci/check-image-security.sh "$image" "$scan"
+          )
+          test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
+          node --input-type=module - "$scan/os-scan-summary.json" "$image_id" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          const [path, imageId] = process.argv.slice(2);
+          const scan = JSON.parse(readFileSync(path, 'utf8'));
+          assert.equal(scan.outcome, 'OS_HIGH_CRITICAL_ZERO');
+          assert.equal(scan.imageConfigDigest, imageId);
+          assert.equal(scan.findingSeverityCounts?.HIGH, 0);
+          assert.equal(scan.findingSeverityCounts?.CRITICAL, 0);
+          NODE
+          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Open the approved ECR publishing session
+        if: steps.release_mode.outputs.mode == 'publish'
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          aws-region: ca-central-1
+          role-to-assume: ${{ vars.ECR_RELEASE_ROLE_ARN }}
+          allowed-account-ids: '402010193138'
+          role-duration-seconds: 900
+          role-session-name: tenant-ecr-${{ github.run_id }}
+          disable-retry: true
+          unset-current-credentials: true
+          inline-session-policy: >-
+            {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"ecr:GetAuthorizationToken","Resource":"*","Condition":{"StringEquals":{"aws:RequestedRegion":"ca-central-1"}}},{"Effect":"Allow","Action":["ecr:BatchCheckLayerAvailability","ecr:InitiateLayerUpload","ecr:UploadLayerPart","ecr:CompleteLayerUpload","ecr:PutImage","ecr:BatchGetImage"],"Resource":"arn:aws:ecr:ca-central-1:402010193138:repository/techlong-sandbox-speedfeast"}]}
+
+      - name: Push the scanned image and verify its ECR digest
+        if: steps.release_mode.outputs.mode == 'publish'
+        shell: bash
+        timeout-minutes: 12
+        env:
+          ECR_IMAGE_ID: ${{ steps.candidate.outputs.image_id }}
+          AWS_MAX_ATTEMPTS: '1'
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$ECR_IMAGE_ID" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          stage="$RUNNER_TEMP/tenant-ecr-release"
+          export DOCKER_CONFIG="$stage/docker-auth"
+          mkdir "$DOCKER_CONFIG"
+          registry=402010193138.dkr.ecr.ca-central-1.amazonaws.com
+          repository=techlong-sandbox-speedfeast
+          tag="sha-$GITHUB_SHA-$GITHUB_RUN_ID"
+          target="$registry/$repository:$tag"
+          trap 'docker logout "$registry" >/dev/null 2>&1 || true' EXIT
+          aws ecr get-login-password --region ca-central-1 | docker login --username AWS --password-stdin "$registry"
+          docker tag "$ECR_IMAGE_ID" "$target"
+          docker push "$target"
+          manifest_response_path="$stage/manifest-response.json"
+          aws ecr batch-get-image --region ca-central-1 --registry-id 402010193138 --repository-name "$repository" \
+            --image-ids "imageTag=$tag" --accepted-media-types application/vnd.docker.distribution.manifest.v2+json application/vnd.oci.image.manifest.v1+json \
+            --output json --no-cli-pager > "$manifest_response_path"
+          node .github/scripts/ecr-branch-release.mjs confirm tenant "$ECR_IMAGE_ID" "$tag" "$manifest_response_path"
