@@ -12,12 +12,12 @@ const environment = 'techlong-sandbox-ecr-publish';
 const ref = 'refs/heads/main';
 const targets = {
   platform: {
-    repository: 'veinyyxy/TechlongSoftware', id: '1323312747', before: '241c4baa2cd72bfd6b7ef93ca9c03bdf2e73e7bd',
+    repository: 'veinyyxy/TechlongSoftware', id: '1323312747', before: '813bde87fb1c3f9887bd83cce19339d77ed0fb2c',
     file: 'platform-ecr-release.yml', workflow: 'Platform branch release to ECR',
     subject: 'repo:veinyyxy@14145707/TechlongSoftware@1323312747:environment:techlong-sandbox-ecr-publish',
   },
   tenant: {
-    repository: 'veinyyxy/SpeedFeast_Backend_main', id: '1064124445', before: 'ae6c2a529ecb01640a38942f116d13e9937282e6',
+    repository: 'veinyyxy/SpeedFeast_Backend_main', id: '1064124445', before: 'a062a4d552ea76b8b24b09ab948954f69a4f8ef2',
     file: 'backend-ecr-release.yml', workflow: 'Release tenant image to ECR',
     subject: 'repo:veinyyxy/SpeedFeast_Backend_main:environment:techlong-sandbox-ecr-publish',
   },
@@ -48,16 +48,23 @@ function selectSource(role, env, event) {
 }
 
 function selectTokenEndpoint(env) {
+  const raw = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+  requireProof(typeof raw === 'string' && raw.length > 0, 'TOKEN_ENDPOINT_MISSING');
+  requireProof(/^[!-~]+$/.test(raw), 'TOKEN_ENDPOINT_FORMAT');
   let url;
-  try { url = new URL(env.ACTIONS_ID_TOKEN_REQUEST_URL); } catch { requireProof(false, 'TOKEN_ENDPOINT'); }
+  try { url = new URL(raw); } catch { requireProof(false, 'TOKEN_ENDPOINT_FORMAT'); }
   requireProof(url.protocol === 'https:' && url.hostname.endsWith('.actions.githubusercontent.com') &&
-    url.pathname.endsWith('/oidctoken') && !url.username && !url.password && !url.port && !url.hash, 'TOKEN_ENDPOINT');
-  const selected = url.searchParams.getAll('audience');
-  requireProof(selected.length === 0 || (selected.length === 1 && selected[0] === audience), 'TOKEN_AUDIENCE');
-  url.searchParams.set('audience', audience);
+    !url.username && !url.password && !url.port && !raw.includes('#'), 'TOKEN_ENDPOINT_ORIGIN');
+  const audiences = url.searchParams.getAll('audience');
+  requireProof(audiences.length === 0 || (audiences.length === 1 && audiences[0] === audience), 'TOKEN_AUDIENCE');
   const credential = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
   requireProof(typeof credential === 'string' && /^[\x21-\x7e]{1,20000}$/.test(credential), 'TOKEN_AUTH');
-  return { url, credential };
+
+  // GitHub supplies the request path and query. Keep its existing encoding when adding the audience.
+  const request = url.href;
+  const separator = request.endsWith('?') ? '' : request.includes('?') ? '&' : '?';
+  const target = audiences.length ? url : new URL(request + separator + 'audience=' + encodeURIComponent(audience));
+  return { url: target, credential };
 }
 
 async function fetchJson(fetchImpl, url, headers, maxBytes, stage) {
