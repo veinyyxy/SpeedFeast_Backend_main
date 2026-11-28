@@ -144,25 +144,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Export the exact checked image
+      - name: Summarize and checksum candidate receipts
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
         run: |
           output="$RUNNER_TEMP/candidate-$CANDIDATE_KIND"
-          docker save "speedfeast-$CANDIDATE_KIND-candidate:$GITHUB_SHA" | gzip -1 > "$output/image.tar.gz"
           cd "$output"
-          sha256sum image.tar.gz candidate-receipt.json self-check.json > SHA256SUMS
-          # Bound one artifact and retain it for only one day. No build cache
-          # accumulation and no private baseline/fixture/database files.
-          test "$(stat -c %s image.tar.gz)" -le 471859200
+          sha256sum candidate-receipt.json self-check.json > SHA256SUMS
           cat candidate-receipt.json >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Retain promotion candidate and small receipts
+      - name: Retain checked candidate receipts
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: ${{ steps.record.outputs.artifact-prefix }}-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: candidate-receipts-${{ steps.record.outputs.artifact-prefix }}-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/candidate-${{ matrix.kind }}/image.tar.gz
             ${{ runner.temp }}/candidate-${{ matrix.kind }}/candidate-receipt.json
             ${{ runner.temp }}/candidate-${{ matrix.kind }}/self-check.json
             ${{ runner.temp }}/candidate-${{ matrix.kind }}/SHA256SUMS
