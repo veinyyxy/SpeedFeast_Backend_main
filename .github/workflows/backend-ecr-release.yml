@@ -72,6 +72,7 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" "$source"
           image_id=$(docker image inspect --format '{{.Id}}' "$image")
           [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker image inspect "$image_id" > "$scan/image-inspect.json"
           (
             cd "$source"
             bash scripts/ci/check-image-security.sh "$image" "$scan"
