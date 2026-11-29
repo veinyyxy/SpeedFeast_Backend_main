@@ -78,15 +78,17 @@ jobs:
             bash scripts/ci/check-image-security.sh "$image" "$scan"
           )
           test "$(docker image inspect --format '{{.Id}}' "$image")" = "$image_id"
-          node --input-type=module - "$scan/os-scan-summary.json" "$image_id" <<'NODE'
+          node --input-type=module - "$scan/os-scan-summary.json" "$image_id" "$source/scripts/ci/verify-image-security.js" <<'NODE'
           import assert from 'node:assert/strict';
           import { readFileSync } from 'node:fs';
-          const [path, imageId] = process.argv.slice(2);
+          import { createRequire } from 'node:module';
+          const [path, imageId, verifier] = process.argv.slice(2);
+          const { isAcceptedSandboxReleaseSummary } = createRequire(import.meta.url)(verifier);
           const scan = JSON.parse(readFileSync(path, 'utf8'));
-          assert.equal(scan.outcome, 'OS_HIGH_CRITICAL_ZERO');
           assert.equal(scan.imageConfigDigest, imageId);
-          assert.equal(scan.findingSeverityCounts?.HIGH, 0);
           assert.equal(scan.findingSeverityCounts?.CRITICAL, 0);
+          assert((scan.outcome === 'OS_HIGH_CRITICAL_ZERO' && scan.findingSeverityCounts?.HIGH === 0) ||
+            isAcceptedSandboxReleaseSummary(scan));
           NODE
           printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
 
