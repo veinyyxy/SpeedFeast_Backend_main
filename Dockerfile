@@ -71,7 +71,7 @@ USER 65532:65532
 # if the only native production dependency cannot load on distroless/glibc.
 RUN ["/usr/local/bin/node", "-e", "if (process.version !== 'v24.18.0') throw new Error('unexpected Node runtime'); const bcrypt = require('bcrypt'); const hash = bcrypt.hashSync('runtime-smoke', 4); if (!bcrypt.compareSync('runtime-smoke', hash)) throw new Error('bcrypt runtime smoke test failed');"]
 
-EXPOSE 3000
+EXPOSE 3000 9443
 
 STOPSIGNAL SIGTERM
 

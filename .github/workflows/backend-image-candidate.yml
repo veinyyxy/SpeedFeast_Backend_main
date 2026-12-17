@@ -2,6 +2,27 @@ name: Backend Image Candidates - Build and Self Check Only
 
 on:
   workflow_dispatch:
+    inputs:
+      oci_evidence:
+        description: Retain only OCI manifest and evidence after the exact checks
+        type: boolean
+        default: false
+      buildkit_image:
+        description: Reviewed docker.io/moby/buildkit manifest reference by sha256
+        type: string
+        required: false
+      replay_inputs_sha256:
+        description: Approved tenant replay materials manifest SHA-256
+        type: string
+        required: false
+      replay_materials_only:
+        description: Verify the approved replay inputs without building an image
+        type: boolean
+        default: false
+      replay_carrier_sha256:
+        description: Approved committed tenant replay carrier declaration SHA-256
+        type: string
+        required: false
   push:
     branches: [main]
     paths:
@@ -32,6 +53,7 @@ concurrency:
 
 jobs:
   image:
+    if: github.event_name != 'workflow_dispatch' || !inputs.replay_materials_only
     name: Build and self-check ${{ matrix.kind }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -63,6 +85,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
 
       - name: Build local linux/amd64 candidate
+        if: github.event_name != 'workflow_dispatch' || !inputs.oci_evidence
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
           CANDIDATE_DOCKERFILE: ${{ matrix.dockerfile }}
@@ -70,6 +93,63 @@ jobs:
           docker build --platform linux/amd64 --file "$CANDIDATE_DOCKERFILE" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "speedfeast-$CANDIDATE_KIND-candidate:$GITHUB_SHA" .
+
+      - name: Export one checked OCI image and Docker load image
+        id: oci_export
+        if: github.event_name == 'workflow_dispatch' && inputs.oci_evidence
+        shell: bash
+        env:
+          CANDIDATE_KIND: ${{ matrix.kind }}
+          CANDIDATE_DOCKERFILE: ${{ matrix.dockerfile }}
+          T42_BUILDKIT_IMAGE: ${{ inputs.buildkit_image }}
+          T42_REPLAY_INPUTS_SHA256: ${{ inputs.replay_inputs_sha256 }}
+          T42_REPLAY_CARRIER_SHA256: ${{ inputs.replay_carrier_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_KIND" == app && "$CANDIDATE_DOCKERFILE" == Dockerfile ]]
+          [[ "$T42_BUILDKIT_IMAGE" == docker.io/moby/buildkit@sha256:a521fc1fd903a46c611c733dd692548512232fba2e0386d6055846a903d05a71 ]]
+          [[ "$T42_REPLAY_INPUTS_SHA256" =~ ^[0-9a-f]{64}$ && "$T42_REPLAY_CARRIER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          stage="$RUNNER_TEMP/t42-tenant-oci"
+          mkdir -m 700 "$stage" "$stage/source" "$stage/prepared" "$stage/docker-config"
+          inputs="$RUNNER_TEMP/t42-replay-inputs"
+          epoch=$(git show -s --format=%ct "$GITHUB_SHA")
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar "$GITHUB_SHA" | tar -xf - -C "$stage/source"
+          (
+            cd "$stage/source"
+            node scripts/ci/t42-replay-carrier.mjs tenant scripts/ci/t42-replay-carrier.json "$T42_REPLAY_CARRIER_SHA256" "$T42_REPLAY_INPUTS_SHA256" "$inputs"
+          )
+          node "$stage/source/scripts/ci/prepare-t42-tenant-replay.mjs" "$inputs" "$stage/source" "$stage/prepared" "$T42_REPLAY_INPUTS_SHA256" "$GITHUB_SHA" "$epoch"
+          export DOCKER_CONFIG="$stage/docker-config"
+          install -d -m 700 "$DOCKER_CONFIG/cli-plugins"
+          buildx="$DOCKER_CONFIG/cli-plugins/docker-buildx"
+          install -m 0500 "$inputs/buildx" "$buildx"
+          printf '%s  %s\n' 5fb31a097304fbf6dd4038649a0decf32c2b9510e4047acd7d68b9d700c46194 "$buildx" | sha256sum --check --strict
+          docker buildx version > "$stage/buildx-version.txt"
+          grep -Eq '(^|[[:space:]])v0[.]39[.]0([[:space:]]|$)' "$stage/buildx-version.txt"
+          builder="t42-tenant-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          image="speedfeast-$CANDIDATE_KIND-candidate:$GITHUB_SHA"
+          docker buildx create --name "$builder" --node "$builder" --driver docker-container --driver-opt "image=$T42_BUILDKIT_IMAGE" >/dev/null
+          trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true' EXIT
+          docker buildx inspect --bootstrap "$builder"
+          expected_buildkit=$(docker image inspect --format '{{.Id}}' "$T42_BUILDKIT_IMAGE")
+          actual_buildkit=$(docker container inspect --format '{{.Image}}' "buildx_buildkit_$builder")
+          verified_buildkit=$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1])).buildkitConfigDigest' "$stage/prepared/replay-inputs.json")
+          [[ "$actual_buildkit" == "$verified_buildkit" && "$expected_buildkit" == "$verified_buildkit" ]]
+          printf 'BuildKit source: %s\nBuildKit config: %s\n' "$T42_BUILDKIT_IMAGE" "$actual_buildkit" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n%s\n' "$T42_BUILDKIT_IMAGE" "$actual_buildkit" > "$stage/buildkit.txt"
+          docker buildx build --builder "$builder" --platform linux/amd64 --file "$stage/prepared/Dockerfile" \
+            --build-context "t42inputs=$inputs/tenant" --build-arg "SOURCE_DATE_EPOCH=$epoch" \
+            --no-cache --network none --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" \
+            --provenance=false --sbom=false \
+            --output "type=oci,dest=$stage/layout,tar=false,oci-mediatypes=true,compression=gzip,compression-level=6,force-compression=true,rewrite-timestamp=true" \
+            --output "type=docker,name=$image,dest=$stage/docker.tar" "$stage/source"
+          docker load --input "$stage/docker.tar"
+          rm -- "$stage/docker.tar"
+          docker image inspect "$image" > "$stage/docker-inspect-before.json"
+          node scripts/ci/first-open-ecr-oci-evidence.mjs inspect "$stage/layout" "$stage/docker-inspect-before.json"
 
       - name: Run isolated container self-check
         env:
@@ -123,9 +203,71 @@ jobs:
           "${{ matrix.kind }}"
 
       - name: Gate operating-system HIGH and CRITICAL before retaining candidates
+        id: os_scan
         env:
           CANDIDATE_KIND: ${{ matrix.kind }}
         run: bash scripts/ci/check-image-security.sh "speedfeast-$CANDIDATE_KIND-candidate:$GITHUB_SHA" "$RUNNER_TEMP/candidate-$CANDIDATE_KIND"
+
+      - name: Verify the same OCI manifest and retain only evidence
+        id: oci_record
+        if: ${{ !cancelled() && steps.oci_export.outcome == 'success' && (steps.os_scan.outcome == 'success' || steps.os_scan.outcome == 'failure') }}
+        shell: bash
+        env:
+          CANDIDATE_KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/t42-tenant-oci"
+          output="$RUNNER_TEMP/candidate-$CANDIDATE_KIND"
+          image="speedfeast-$CANDIDATE_KIND-candidate:$GITHUB_SHA"
+          docker image inspect "$image" > "$stage/docker-inspect-after.json"
+          node scripts/ci/first-open-ecr-oci-evidence.mjs inspect "$stage/layout" "$stage/docker-inspect-after.json"
+          node --input-type=module - "$stage" "$output" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const [stage, output] = process.argv.slice(2);
+          const read = (base, name) => JSON.parse(readFileSync(join(base, name), 'utf8'));
+          const [before] = read(stage, 'docker-inspect-before.json');
+          const [after] = read(stage, 'docker-inspect-after.json');
+          const smoke = read(output, 'self-check.json');
+          assert.equal(after.Id, before.Id);
+          assert.deepEqual(after.RootFS.Layers, before.RootFS.Layers);
+          assert.equal(after.Config.Labels['org.opencontainers.image.revision'], process.env.GITHUB_SHA);
+          assert.equal(smoke.outcome, 'APP_CONTAINER_SMOKE_VERIFIED');
+          assert.equal(smoke.platform, 'linux/amd64');
+          assert.equal(smoke.network, 'none');
+          assert.equal(smoke.cloudMutationPerformed, false);
+          const [buildkitImage, buildkitConfigDigest] = readFileSync(join(stage, 'buildkit.txt'), 'utf8').trimEnd().split('\n');
+          const buildxVersion = readFileSync(join(stage, 'buildx-version.txt'), 'utf8').trim();
+          assert.match(buildkitImage, /^docker[.]io\/moby\/buildkit@sha256:[0-9a-f]{64}$/);
+          assert.match(buildkitConfigDigest, /^sha256:[0-9a-f]{64}$/);
+          assert.ok(buildxVersion.length > 0 && buildxVersion.length < 256);
+          const replayInputs = readFileSync(join(stage, 'prepared', 'replay-inputs.json'));
+          const replayInputsSha256 = createHash('sha256').update(replayInputs).digest('hex');
+          const selfCheck = {schema: 'techlong/t42-oci-self-check/v1', sourceCommit: process.env.GITHUB_SHA,
+            imageConfigDigest: after.Id, platform: 'linux/amd64', network: 'none', outcome: 'PASSED',
+            buildkitImage, buildkitConfigDigest, buildxVersion, replayInputsSha256};
+          writeFileSync(join(stage, 'oci-self-check.json'), JSON.stringify(selfCheck), {flag: 'wx'});
+          NODE
+          mkdir -m 700 "$stage/evidence"
+          cp -- "$stage/oci-self-check.json" "$stage/evidence/oci-self-check.json"
+          cp -- "$stage/prepared/replay-inputs.json" "$stage/evidence/replay-inputs.json"
+          node scripts/ci/first-open-ecr-oci-evidence.mjs record "$stage/layout" "$stage/docker-inspect-after.json" \
+            "$stage/evidence" "$output/os-scan.json" "$output/os-scan-summary.json" "$stage/evidence/oci-self-check.json"
+
+      - name: Retain OCI manifest and evidence only
+        if: ${{ !cancelled() && steps.oci_record.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: oci-evidence-${{ matrix.kind }}-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/t42-tenant-oci/evidence/oci-manifest.json
+            ${{ runner.temp }}/t42-tenant-oci/evidence/oci-receipt.json
+            ${{ runner.temp }}/t42-tenant-oci/evidence/oci-self-check.json
+            ${{ runner.temp }}/t42-tenant-oci/evidence/replay-inputs.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Record the exact checked and scanned image
         id: record
@@ -164,3 +306,85 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
+
+  replay_materials:
+    name: Verify tenant replay materials only
+    if: github.event_name == 'workflow_dispatch' && inputs.replay_materials_only && !inputs.oci_evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out exact source for material verification
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Load and rehash exact replay inputs without starting a builder
+        shell: bash
+        env:
+          T42_OCI_EVIDENCE: ${{ inputs.oci_evidence }}
+          T42_REPLAY_INPUTS_SHA256: ${{ inputs.replay_inputs_sha256 }}
+          T42_REPLAY_CARRIER_SHA256: ${{ inputs.replay_carrier_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$T42_OCI_EVIDENCE" == false ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ && "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$GITHUB_REPOSITORY" == veinyyxy/SpeedFeast_Backend_main && "$GITHUB_REPOSITORY_ID" == 1064124445 ]]
+          [[ "$GITHUB_WORKFLOW_REF" == "$GITHUB_REPOSITORY/.github/workflows/backend-image-candidate.yml@refs/heads/main" ]]
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]
+          [[ "$T42_REPLAY_INPUTS_SHA256" =~ ^[0-9a-f]{64}$ && "$T42_REPLAY_CARRIER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          stage="$RUNNER_TEMP/t42-tenant-replay-materials"
+          mkdir -m 700 "$stage" "$stage/source" "$stage/prepared"
+          inputs="$RUNNER_TEMP/t42-replay-inputs"
+          epoch=$(git show -s --format=%ct "$GITHUB_SHA")
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar "$GITHUB_SHA" > "$stage/source.tar"
+          source_archive_sha256=$(sha256sum -- "$stage/source.tar")
+          source_archive_sha256=${source_archive_sha256%% *}
+          tar -xf "$stage/source.tar" -C "$stage/source"
+          (
+            cd "$stage/source"
+            node scripts/ci/t42-replay-carrier.mjs tenant scripts/ci/t42-replay-carrier.json "$T42_REPLAY_CARRIER_SHA256" "$T42_REPLAY_INPUTS_SHA256" "$inputs"
+          ) > "$stage/carrier-verification.json"
+          node "$stage/source/scripts/ci/prepare-t42-tenant-replay.mjs" "$inputs" "$stage/source" "$stage/prepared" "$T42_REPLAY_INPUTS_SHA256" "$GITHUB_SHA" "$epoch"
+          node --input-type=module - "$stage" "$epoch" "$source_archive_sha256" <<'NODE'
+          import assert from 'node:assert/strict';
+          import { createHash } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const [stage, epoch, sourceArchiveSha256] = process.argv.slice(2);
+          const loaded = JSON.parse(readFileSync(join(stage, 'carrier-verification.json')));
+          const replayRaw = readFileSync(join(stage, 'prepared', 'replay-inputs.json'));
+          const replay = JSON.parse(replayRaw);
+          assert.equal(loaded.role, 'tenant');
+          assert.equal(loaded.carrierConfigSha256, process.env.T42_REPLAY_CARRIER_SHA256);
+          assert.equal(loaded.materialsSha256, process.env.T42_REPLAY_INPUTS_SHA256);
+          assert.equal(replay.role, 'tenant');
+          assert.equal(replay.sourceCommit, process.env.GITHUB_SHA);
+          assert.equal(replay.sourceDateEpoch, epoch);
+          assert.equal(replay.materialsManifestSha256, loaded.materialsSha256);
+          assert.match(sourceArchiveSha256, /^[0-9a-f]{64}$/);
+          const receipt = {schema: 'techlong/t42-replay-materials-preflight/v1', role: 'tenant',
+            sourceCommit: replay.sourceCommit, sourceDateEpoch: replay.sourceDateEpoch, sourceArchiveSha256,
+            repository: process.env.GITHUB_REPOSITORY, repositoryId: process.env.GITHUB_REPOSITORY_ID,
+            workflowRef: process.env.GITHUB_WORKFLOW_REF, runId: process.env.GITHUB_RUN_ID,
+            runAttempt: Number(process.env.GITHUB_RUN_ATTEMPT), runnerEnvironment: process.env.RUNNER_ENVIRONMENT,
+            runnerArchitecture: process.env.RUNNER_ARCH, imageBuilds: 0, osScans: 0,
+            carrierConfigSha256: loaded.carrierConfigSha256, archiveSha256: loaded.archiveSha256,
+            archiveBytes: loaded.archiveBytes, materialFiles: loaded.materialFiles,
+            materialsManifestSha256: replay.materialsManifestSha256,
+            replayInputsSha256: createHash('sha256').update(replayRaw).digest('hex'),
+            buildxSha256: replay.buildxSha256, buildkitManifestDigest: replay.buildkitManifestDigest,
+            buildkitConfigDigest: replay.buildkitConfigDigest};
+          writeFileSync(join(stage, 'materials-preflight.json'), JSON.stringify(receipt) + '\n', {flag: 'wx'});
+          NODE
+
+      - name: Retain only the tenant materials verification receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: tenant-replay-materials-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/t42-tenant-replay-materials/materials-preflight.json
+          if-no-files-found: error
+          retention-days: 1

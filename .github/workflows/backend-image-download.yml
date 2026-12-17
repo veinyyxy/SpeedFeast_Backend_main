@@ -1,0 +1,58 @@
+name: Download encrypted tenant image
+
+on:
+  workflow_dispatch:
+    inputs:
+      recipient_key:
+        description: Public recipient key from the image download helper
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.run_attempt == '1' && github.repository == 'veinyyxy/SpeedFeast_Backend_main' &&
+      github.repository_id == '1064124445' && github.repository_owner_id == '14145707' &&
+      github.actor_id == '14145707'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the selected commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build and encrypt the tenant image
+        shell: bash
+        env:
+          RECIPIENT_KEY: ${{ inputs.recipient_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          stage="$RUNNER_TEMP/tenant-image-download"
+          source="$stage/source"
+          artifact_dir="$stage/artifact"
+          mkdir "$stage" "$source" "$artifact_dir"
+          git -c core.autocrlf=false -c core.eol=lf archive --format=tar "$GITHUB_SHA" | tar -xf - -C "$source"
+          helper="$source/.github/scripts/github-image-download.mjs"
+          node "$helper" validate-key "$RECIPIENT_KEY"
+          image="speedfeast-tenant-download:$GITHUB_SHA"
+          docker build --platform linux/amd64 --file "$source/Dockerfile" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" --tag "$image" "$source"
+          docker save "$image" | gzip -n | node "$helper" encrypt "$RECIPIENT_KEY" - "$artifact_dir/tenant-image.tar.gz.enc"
+
+      - name: Retain the encrypted download only
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: encrypted-tenant-image-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tenant-image-download/artifact/tenant-image.tar.gz.enc
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0

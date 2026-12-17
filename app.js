@@ -46,6 +46,11 @@ app.set('views', path.join(__dirname, 'views'));
 app.set('view engine', 'pug');
 
 app.disable('x-powered-by');
+const privateSaasControl = process.env.TECHLONG_SAAS_CONTROL_TLS_PORT !== undefined ||
+  process.env.TECHLONG_SAAS_CONTROL_TLS_NAME !== undefined;
+if (privateSaasControl) {
+  app.use('/api/saas', (_req, res) => res.sendStatus(404));
+}
 app.use(helmet({
   // Product images are intentionally consumed by the buyer and merchant origins.
   crossOriginResourcePolicy: { policy: 'cross-origin' },
@@ -154,7 +159,7 @@ app.use('/api', require('./routes/config.js'));
 app.use('/api', require('./routes/payment_methods.js'));
 app.use('/api/buyer', require('./routes/buyer_access.js'));
 app.use('/api/buyer', require('./routes/buyer_notifications.js'));
-app.use('/api/saas', require('./routes/saas_control.js'));
+if (!privateSaasControl) app.use('/api/saas', require('./routes/saas_control.js'));
 app.use('/api/merchant', require('./routes/merchant_auth.js'));
 app.use('/api/merchant', require('./routes/merchant_stores.js'));
 app.use('/api/merchant', require('./routes/merchant_users.js'));

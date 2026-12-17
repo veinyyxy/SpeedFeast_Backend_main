@@ -159,7 +159,10 @@ async function storeMerchantImageAsset({
       }
     }
 
-    objectKey = path.posix.join(productImageObjectPrefix, filename);
+    const relativeKey = path.posix.join(productImageObjectPrefix, filename);
+    objectKey = storageClient.provider === 's3'
+      ? storageClient.keyForUpload(relativeKey)
+      : relativeKey;
     const publicUrl = storageClient.publicUrl(objectKey);
 
     if (storageClient.provider === 's3') {

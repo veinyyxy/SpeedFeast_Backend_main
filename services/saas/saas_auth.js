@@ -65,6 +65,7 @@ function buildSaasAuthConfig(env = process.env) {
       env.SAAS_LICENSE_AUDIENCE || env.SAAS_JWT_AUDIENCE || ''
     ).trim(),
     algorithms: parseAlgorithms(env.SAAS_JWT_ALGORITHMS),
+    directTls: env.TECHLONG_SAAS_CONTROL_TLS_PORT === '9443',
     requireMtls: readBoolean(env.SAAS_REQUIRE_MTLS, false),
     trustProxyMtlsHeader: readBoolean(env.SAAS_TRUST_PROXY_MTLS_HEADER, false),
     proxyMtlsMode: readProxyMtlsMode(env.SAAS_MTLS_PROXY_MODE),
@@ -145,6 +146,10 @@ function verifyControlToken(token, config) {
   } catch (_error) {
     throw new SaasAuthenticationError('Invalid or expired SaaS bearer token');
   }
+  if (config.directTls && (payload.aud !== config.audience || !Number.isSafeInteger(payload.exp) ||
+      !Number.isSafeInteger(payload.iat) || payload.exp <= payload.iat || payload.exp - payload.iat > 60)) {
+    throw new SaasAuthenticationError('Invalid SaaS execution authorization');
+  }
   if (!payload.sub) {
     throw new SaasAuthenticationError('SaaS bearer token subject is required');
   }
@@ -204,6 +209,9 @@ function createSaasAuthMiddleware({ env = process.env } = {}) {
   return function authenticateSaasRequest(req, res, next) {
     try {
       const config = buildSaasAuthConfig(env);
+      if (config.directTls && req.socket?.encrypted !== true) {
+        throw new SaasAuthenticationError('SaaS management requires the private TLS listener');
+      }
       assertMtls(req, config);
       const payload = verifyControlToken(bearerToken(req), config);
       req.saasActor = {

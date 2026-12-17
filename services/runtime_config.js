@@ -55,6 +55,7 @@ function validateProductionEnvironment(env = process.env) {
   const imageStorageProvider = String(
     env.IMAGE_STORAGE_PROVIDER || ''
   ).trim().toLowerCase();
+  const directSaas = env.TECHLONG_SAAS_CONTROL_TLS_PORT !== undefined || env.TECHLONG_SAAS_CONTROL_TLS_NAME !== undefined;
   const required = [
     'APP_IMAGE_REVISION',
     'AWS_REGION',
@@ -71,10 +72,9 @@ function validateProductionEnvironment(env = process.env) {
     'SAAS_INSTANCE_ID',
     'SAAS_JWT_AUDIENCE',
     'SAAS_JWT_ISSUER',
-    'SAAS_MTLS_PROXY_MODE',
     'SAAS_REQUIRE_INSTANCE_CLAIM',
-    'SAAS_REQUIRE_MTLS',
-    'SAAS_TRUST_PROXY_MTLS_HEADER',
+    ...(directSaas ? ['TECHLONG_SAAS_CONTROL_TLS_PORT', 'TECHLONG_SAAS_CONTROL_TLS_NAME', 'SAAS_LICENSE_AUDIENCE'] :
+      ['SAAS_MTLS_PROXY_MODE', 'SAAS_REQUIRE_MTLS', 'SAAS_TRUST_PROXY_MTLS_HEADER']),
     'SMS_PROVIDER',
   ];
 
@@ -164,21 +164,22 @@ function validateProductionEnvironment(env = process.env) {
   assertHttpsUrl(env.SAAS_JWT_ISSUER, 'SAAS_JWT_ISSUER');
 
   const instanceId = String(env.SAAS_INSTANCE_ID).trim();
-  if (String(env.SAAS_JWT_AUDIENCE).trim() !== `speedfeast-instance:${instanceId}`) {
-    throw new Error(
-      'SAAS_JWT_AUDIENCE must be speedfeast-instance:<SAAS_INSTANCE_ID>'
-    );
+  const baseAudience = `speedfeast-instance:${instanceId}`;
+  const audience = String(env.SAAS_JWT_AUDIENCE).trim();
+  const executionPrefix = baseAudience + ':execution:';
+  if (directSaas ? !audience.startsWith(executionPrefix) || !/^exec_[a-f0-9]{32}$/.test(audience.slice(executionPrefix.length)) ||
+      env.SAAS_LICENSE_AUDIENCE !== baseAudience || env.TECHLONG_SAAS_CONTROL_TLS_PORT !== '9443' ||
+      env.SAAS_MTLS_PROXY_MODE !== undefined || readBoolean(env.SAAS_REQUIRE_MTLS, false) ||
+      readBoolean(env.SAAS_TRUST_PROXY_MTLS_HEADER, false) : audience !== baseAudience) {
+    throw new Error('SAAS_JWT_AUDIENCE or private SaaS control configuration is invalid');
   }
-  for (const name of [
-    'SAAS_REQUIRE_INSTANCE_CLAIM',
-    'SAAS_REQUIRE_MTLS',
-    'SAAS_TRUST_PROXY_MTLS_HEADER',
-  ]) {
+  for (const name of directSaas ? ['SAAS_REQUIRE_INSTANCE_CLAIM'] :
+    ['SAAS_REQUIRE_INSTANCE_CLAIM', 'SAAS_REQUIRE_MTLS', 'SAAS_TRUST_PROXY_MTLS_HEADER']) {
     if (!readBoolean(env[name], false)) {
       throw new Error(`${name} must be true in production`);
     }
   }
-  if (String(env.SAAS_MTLS_PROXY_MODE).trim().toLowerCase() !== 'aws_alb_verify') {
+  if (!directSaas && String(env.SAAS_MTLS_PROXY_MODE).trim().toLowerCase() !== 'aws_alb_verify') {
     throw new Error('SAAS_MTLS_PROXY_MODE must be aws_alb_verify in production');
   }
 

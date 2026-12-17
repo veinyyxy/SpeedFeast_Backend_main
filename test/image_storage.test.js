@@ -134,6 +134,7 @@ test('S3 object is deleted when the media_assets insert fails', async () => {
   const storageClient = {
     provider: 's3',
     bucket: 'speedfeast-images',
+    keyForUpload: (key) => key,
     publicUrl: (key) => `https://images.example.com/${key}`,
     async upload(value) { uploaded.push(value); },
     async remove(key) { removed.push(key); },
@@ -167,6 +168,7 @@ test('S3 media record contains provider, bucket, key, and public URL', async () 
   const storageClient = {
     provider: 's3',
     bucket: 'speedfeast-images',
+    keyForUpload: (key) => key,
     publicUrl: (key) => `https://images.example.com/${key}`,
     async upload() {},
     async remove() {},
@@ -202,4 +204,89 @@ test('S3 media record contains provider, bucket, key, and public URL', async () 
   assert.equal(query.params[2], 'speedfeast-images');
   assert.match(query.params[3], /^products\/2026\/07\/.+\.png$/);
   assert.equal(query.params[4], `https://images.example.com/${query.params[3]}`);
+});
+
+const SHARED_BUCKET = 'techlong-sandbox-tenant-files-402010193138-ca-central-1';
+const APP_A = 'app_' + 'a'.repeat(32);
+const APP_B = 'app_' + 'b'.repeat(32);
+const MEDIA_ORIGIN = 'https://images.example.com';
+
+function sharedImageStorageEnv(instanceId) {
+  return {
+    NODE_ENV: 'production',
+    IMAGE_STORAGE_PROVIDER: 's3',
+    IMAGE_S3_BUCKET: SHARED_BUCKET,
+    IMAGE_STORAGE_MODE: 'shared-tenant-prefix-v1',
+    AWS_REGION: 'ca-central-1',
+    IMAGE_PUBLIC_BASE_URL: MEDIA_ORIGIN,
+    SAAS_INSTANCE_ID: instanceId,
+    IMAGE_S3_KEY_PREFIX: 'tenants/' + instanceId + '/',
+  };
+}
+
+function inMemoryS3(env, commands) {
+  class PutObjectCommand { constructor(input) { this.input = input; } }
+  class DeleteObjectCommand { constructor(input) { this.input = input; } }
+  return createImageStorage({
+    env,
+    s3Client: { async send(command) { commands.push(command.input); } },
+    s3Sdk: { PutObjectCommand, DeleteObjectCommand },
+  });
+}
+
+test('shared image storage requires the exact server-side tenant prefix and HTTPS origin', () => {
+  const env = sharedImageStorageEnv(APP_A);
+  assert.equal(resolveImageStorageConfig(env).keyPrefix, env.IMAGE_S3_KEY_PREFIX);
+  assert.throws(() => resolveImageStorageConfig({ ...env, IMAGE_S3_KEY_PREFIX: '' }), /IMAGE_S3_KEY_PREFIX/);
+  assert.throws(() => resolveImageStorageConfig({ ...env, SAAS_INSTANCE_ID: APP_B }), /IMAGE_S3_KEY_PREFIX/);
+  assert.throws(() => resolveImageStorageConfig({ ...env, SAAS_INSTANCE_ID: 'app_../other' }), /IMAGE_S3_KEY_PREFIX/);
+  const portable = { ...sharedImageStorageEnv('app_' + 'a'.repeat(24)), IMAGE_S3_BUCKET: 'techlong-europe-tenant-images', AWS_REGION: 'eu-west-1' };
+  assert.equal(resolveImageStorageConfig(portable).bucket, portable.IMAGE_S3_BUCKET);
+  assert.equal(resolveImageStorageConfig(portable).keyPrefix, portable.IMAGE_S3_KEY_PREFIX);
+  assert.throws(() => resolveImageStorageConfig({ ...env, IMAGE_STORAGE_MODE: undefined }), /IMAGE_STORAGE_MODE/);
+  assert.throws(() => resolveImageStorageConfig({ ...env, IMAGE_STORAGE_MODE: 'unknown' }), /IMAGE_STORAGE_MODE/);
+  assert.throws(() => resolveImageStorageConfig({ ...env, TECHLONG_SAAS_CONTROL_TLS_PORT: '9443', IMAGE_STORAGE_MODE: undefined }), /IMAGE_STORAGE_MODE/);
+  assert.throws(() => resolveImageStorageConfig({ ...env, IMAGE_PUBLIC_BASE_URL: 'http://images.example.com' }), /HTTPS origin/);
+});
+
+test('shared bucket issues tenant-specific product URLs and rejects sibling writes and deletes', async () => {
+  const commands = [];
+  const a = inMemoryS3(sharedImageStorageEnv(APP_A), commands);
+  const b = inMemoryS3(sharedImageStorageEnv(APP_B), commands);
+  const relativeKey = 'products/2026/07/image.png';
+  const key = a.keyForUpload(relativeKey);
+  const sibling = b.keyForUpload(relativeKey);
+  assert.equal(key, 'tenants/' + APP_A + '/' + relativeKey);
+  assert.notEqual(key, sibling);
+  assert.equal(a.publicUrl(key), MEDIA_ORIGIN + '/' + key);
+  assert.throws(() => a.keyForUpload('products/2026/07/../../private/file.png'), /relative product image key/);
+  for (const invalid of [sibling, relativeKey, 'tenants/' + APP_A + '/private/file.png', key + '/../another.png']) {
+    assert.throws(() => a.publicUrl(invalid), /outside the tenant product prefix/);
+    await assert.rejects(a.upload({ objectKey: invalid, buffer: PNG_HEADER, contentType: 'image/png' }), /outside the tenant product prefix/);
+    await assert.rejects(a.remove(invalid), /outside the tenant product prefix/);
+  }
+  assert.equal(commands.length, 0);
+  await a.upload({ objectKey: key, buffer: PNG_HEADER, contentType: 'image/png' });
+  await a.remove(key);
+  assert.deepEqual(commands.map(({ Bucket, Key }) => ({ Bucket, Key })), [
+    { Bucket: SHARED_BUCKET, Key: key }, { Bucket: SHARED_BUCKET, Key: key },
+  ]);
+});
+
+test('merchant image persistence and compensation use the exact same tenant-prefixed key', async () => {
+  const commands = [];
+  const storageClient = inMemoryS3(sharedImageStorageEnv(APP_A), commands);
+  let query;
+  await assert.rejects(storeMerchantImageAsset({
+    file: { buffer: PNG_HEADER, size: PNG_HEADER.length, originalname: 'product.png' },
+    productImageObjectPrefix: 'products/2026/07',
+    merchantAuthPayload: { merchant_user_id: 'merchant-user-1' },
+    storageClient,
+    dbPool: { async query(_sql, params) { query = params; throw new Error('database unavailable'); } },
+  }), /database unavailable/);
+  assert.equal(commands.length, 2);
+  assert.equal(query[2], SHARED_BUCKET);
+  assert.ok(query[3].startsWith('tenants/' + APP_A + '/products/2026/07/'));
+  assert.equal(query[4], MEDIA_ORIGIN + '/' + query[3]);
+  assert.deepEqual(commands.map(command => command.Key), [query[3], query[3]]);
 });

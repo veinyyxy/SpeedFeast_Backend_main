@@ -13,12 +13,21 @@ for(const [kind,file] of Object.entries(candidateWorkflows))test(`${kind} candid
   const workflow=read(file);
   assert.match(workflow,/permissions:\s*contents: read/);assert.match(workflow,/\n  workflow_dispatch:/);
   assert.match(workflow,/persist-credentials: false/);assert.match(workflow,/retention-days: 1/);
-  for(const forbidden of ['id-token:','secrets.','configure-aws-credentials','amazon-ecr-login','docker push','push: true','workflow_run:','workflow_call:','environment:','continue-on-error:','inputs.'])assert.ok(!workflow.includes(forbidden));
+  for(const forbidden of ['id-token:','secrets.','configure-aws-credentials','amazon-ecr-login','docker push','push: true','workflow_run:','workflow_call:','environment:','continue-on-error:'])assert.ok(!workflow.includes(forbidden),forbidden);
+  const inputs=[...new Set(Array.from(workflow.matchAll(/(?<![\w-])inputs\.([a-zA-Z0-9_]+)/g),match=>match[1]))].sort();
+  assert.deepEqual(inputs,kind==='app'?['buildkit_image','oci_evidence','replay_carrier_sha256','replay_inputs_sha256','replay_materials_only']:[]);
   assert.deepEqual(Array.from(workflow.matchAll(/^\s+- kind: (\S+)$/gm),m=>m[1]),[kind]);
   assert.deepEqual(Array.from(workflow.matchAll(/^\s+dockerfile: (\S+)$/gm),m=>m[1]),[kind==='app'?'Dockerfile':'Dockerfile.lifecycle']);
   assert.match(workflow,/timeout-minutes: 25/);assert.match(workflow,/runs-on: ubuntu-24.04/);
-  if(kind==='app')assert.match(workflow,/branches: \[main\]/);
-  else assert.match(workflow,/^on:\r?\n  workflow_dispatch:\r?\n\r?\n/m);
+  if(kind==='app'){
+    assert.match(workflow,/branches: \[main\]/);
+    assert.match(workflow,/if: github\.event_name == 'workflow_dispatch' && inputs\.oci_evidence/);
+    assert.match(workflow,/type=oci,dest=\$stage\/layout,tar=false/);
+    assert.match(workflow,/type=docker,name=\$image,dest=\$stage\/docker\.tar/);
+    assert.match(workflow,/first-open-ecr-oci-evidence\.mjs record/);
+    const evidencePaths=Array.from(workflow.matchAll(/runner\.temp \}\}\/t42-tenant-oci\/evidence\/(\S+)/g),match=>match[1]);
+    assert.deepEqual(evidencePaths,['oci-manifest.json','oci-receipt.json','oci-self-check.json','replay-inputs.json']);
+  }else assert.match(workflow,/^on:\r?\n  workflow_dispatch:\r?\n\r?\n/m);
   for(const [,pin]of workflow.matchAll(/uses: [\w/-]+@([^\s]+)/g))assert.match(pin,/^[a-f0-9]{40}$/);
   const script=read('scripts/ci/check-image-candidate.sh');
   assert.ok(script.includes('--network none'));assert.ok(script.includes('--read-only'));assert.ok(script.includes('TMPFS')||script.includes('--tmpfs'));

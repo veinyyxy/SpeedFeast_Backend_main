@@ -14,7 +14,7 @@ const { QuotaExceededError, quotaErrorResponse } = require('../services/saas/quo
 const router = express.Router();
 router.use(createSaasAuthMiddleware());
 
-// Private mTLS listener + scoped JWT; never a provisioning/epoch receipt.
+// Technical probes are never provisioning or epoch receipts.
 for (const [path, method] of [['/bootstrap', 'bootstrap'], ['/readiness', 'initialized']]) {
   router.get(path, async (req, res) => {
     res.set('Cache-Control', 'no-store');

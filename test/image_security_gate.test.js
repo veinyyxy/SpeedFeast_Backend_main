@@ -35,14 +35,21 @@ test('only the original app push accepts exactly the recorded Sandbox HIGH, neve
     GITHUB_WORKFLOW_REF:'veinyyxy/SpeedFeast_Backend_main/.github/workflows/backend-image-candidate.yml@refs/heads/main'};
   const event={repository:{id:1064124445},ref:env.GITHUB_REF,before:'1cd598f1fc7505813b311783b1a96b40c2a60251',
     after:commit,forced:false,created:false,deleted:false};
-  const dockerfile=fs.readFileSync('Dockerfile','utf8');
-  const context={image:appImage,env,event,dockerfile};
+  const retiredBase='sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2';
+  const historicalDockerfile='FROM gcr.io/distroless/cc-debian13:nonroot@'+retiredBase+' AS runtime\n';
+  const context={image:appImage,env,event,dockerfile:historicalDockerfile};
   assert.equal(isSandboxAppRun(context),true);
   for(const contextOverride of [
     {image},{env:{...env,GITHUB_EVENT_NAME:'workflow_dispatch'}},{env:{...env,GITHUB_RUN_ATTEMPT:'2'}},
     {event:{...event,forced:true}},{event:{...event,before:commit}},{event:{...event,repository:{id:123}}},
-    {dockerfile:dockerfile.replace('cb87acc5','db87acc5')},
+    {dockerfile:historicalDockerfile.replace('cb87acc5','db87acc5')},
   ])assert.equal(isSandboxAppRun({...context,...contextOverride}),false);
+  const dockerfile=fs.readFileSync('Dockerfile','utf8');
+  const runtime=/^FROM gcr\.io\/distroless\/cc-debian13:nonroot@(sha256:[a-f0-9]{64}) AS runtime\r?$/m.exec(dockerfile);
+  assert.ok(runtime,'Current Dockerfile must pin its app runtime');
+  assert.notEqual(runtime[1],retiredBase);
+  const currentAppRun=isSandboxAppRun({...context,dockerfile});
+  assert.equal(currentAppRun,false);
   const known={Severity:'HIGH',VulnerabilityID:'CVE-2026-124709',PkgName:'libssl3t64',InstalledVersion:'3.5.7-1~deb13u3'};
   function decide(findings,scanExit=77,sandboxAppRun=true){
     const input=sample();input.image=input.report.ArtifactName=appImage;
@@ -54,7 +61,7 @@ test('only the original app push accepts exactly the recorded Sandbox HIGH, neve
   assert.deepEqual(accepted.findingSeverityCounts,{HIGH:1,CRITICAL:0});
   assert.equal(accepted.ignoredFindingsAllowed,false);
   for(const result of [
-    decide([known],1),decide([known],0),decide([known],77,false),
+    decide([known],1),decide([known],0),decide([known],77,currentAppRun),
     decide([known,known]),decide([{...known,Severity:'CRITICAL'}]),
     decide([{...known,VulnerabilityID:'CVE-2026-76844'}]),decide([{...known,InstalledVersion:'3.5.9-1~deb13u1'}]),
     decide([{...known,FixedVersion:'3.5.10'}]),
@@ -67,14 +74,39 @@ test('scanner uses pinned binary and cannot consume repository exceptions or con
   assert.ok(source.includes('sha256sum --check --strict'));assert.ok(source.includes('--image-src docker'));
   assert.ok(source.includes('--ignorefile "$scanner/empty.ignore"'));
   for(const text of ['--ignore-unfixed','--skip-db-update','aws ','docker push'])assert.ok(!source.includes(text));
-  for(const file of ['backend-image-candidate.yml','backend-lifecycle-image-candidate.yml']){
-    const workflow=fs.readFileSync('.github/workflows/'+file,'utf8');
+  const readWorkflow=file=>fs.readFileSync('.github/workflows/'+file,'utf8').replaceAll('\r\n','\n');
+  const app=readWorkflow('backend-image-candidate.yml');
+  const lifecycle=readWorkflow('backend-lifecycle-image-candidate.yml');
+  const record='      - name: Record the exact checked and scanned image\n';
+  for(const workflow of [app,lifecycle]){
     assert.match(workflow,/run: npm audit --omit=dev --audit-level=high/);
-    assert.ok(workflow.indexOf('check-image-security.sh "')>=0);
-    assert.ok(workflow.indexOf('check-image-security.sh "')<workflow.indexOf('Record the exact checked and scanned image'));
-    assert.ok(workflow.indexOf('Record the exact checked and scanned image')<workflow.indexOf('Export the exact checked image'));
+    const scan=workflow.indexOf('check-image-security.sh "'), recorded=workflow.indexOf(record);
+    assert.ok(scan>=0 && scan<recorded);
     assert.doesNotMatch(workflow,/continue-on-error:/);
   }
+  const checksum=app.indexOf('      - name: Summarize and checksum candidate receipts\n');
+  const retain=app.indexOf('      - name: Retain checked candidate receipts\n');
+  assert.ok(app.indexOf(record)<checksum && checksum<retain);
+  assert.doesNotMatch(app,/\b(?:docker(?:\s+image)?\s+save|image\.tar\.gz|Export the exact checked image)\b/);
+  const imageJob = app.split('\n  replay_materials:\n')[0];
+  const uploads=imageJob.split(/^ {6}- /m).filter(step=>/^(?: {8})?uses: actions\/upload-artifact@/m.test(step));
+  const ociArtifactDir='${{ runner.temp }}/t42-tenant-oci/evidence/';
+  const artifactDir='${{ runner.temp }}/candidate-${{ matrix.kind }}/';
+  assert.deepEqual(uploads.map(step=>{
+    const path=/^ {10}path: \|\n((?:^ {12}\S[^\n]*\n)+)/m.exec(step);
+    assert.ok(path,'Public artifact paths must be listed explicitly');
+    return path[1].trim().split(/\n +/);
+  }),[
+    ['oci-manifest.json','oci-receipt.json','oci-self-check.json','replay-inputs.json'].map(file=>ociArtifactDir+file),
+    ['os-scan.json','os-scan-summary.json'].map(file=>artifactDir+file),
+    ['candidate-receipt.json','self-check.json','SHA256SUMS'].map(file=>artifactDir+file),
+  ]);
+  assert.match(uploads[0],/^ {8}if:.*steps\.oci_record\.outcome == 'success'/m);
+  assert.match(uploads[1],/^ {8}if: always\(\)$/m);
+  assert.doesNotMatch(uploads[2],/^ {8}if:.*always\(\)/m);
+  assert.match(lifecycle,/^on:\n {2}workflow_dispatch:\n\n/m);
+  assert.ok(lifecycle.indexOf(record)<lifecycle.indexOf('      - name: Export the exact checked image\n'));
+  assert.match(lifecycle,/^ {12}.*\/image\.tar\.gz$/m);
 });
 test('lifecycle final layer is nonroot and contains patched Python plus minimal dynamic dependencies',()=>{
   const docker=fs.readFileSync('Dockerfile.lifecycle','utf8');

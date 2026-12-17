@@ -9,6 +9,25 @@ const SUPPORTED_IMAGE_MIMES = Object.freeze({
   'image/webp': '.webp',
 });
 
+const SHARED_TENANT_MODE = 'shared-tenant-prefix-v1';
+const TENANT_INSTANCE_ID = /^app_(?:[a-f0-9]{24}|[a-f0-9]{32})$/;
+const PRODUCT_IMAGE_KEY = /^products\/\d{4}\/(?:0[1-9]|1[0-2])\/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(?:jpg|png|webp)$/;
+
+function resolveTenantImagePrefix(mode, instanceId, prefix) {
+  if (mode !== undefined && mode !== SHARED_TENANT_MODE) throw new Error('IMAGE_STORAGE_MODE is invalid');
+  if (mode === undefined) {
+    if (prefix !== undefined && prefix !== '') {
+      throw new Error('IMAGE_S3_KEY_PREFIX requires IMAGE_STORAGE_MODE=shared-tenant-prefix-v1');
+    }
+    return null;
+  }
+  if (typeof instanceId !== 'string' || !TENANT_INSTANCE_ID.test(instanceId) ||
+      prefix !== 'tenants/' + instanceId + '/') {
+    throw new Error('IMAGE_S3_KEY_PREFIX must match the shared bucket tenant instance');
+  }
+  return prefix;
+}
+
 function isProductionEnvironment(env) {
   return ['prod', 'production'].includes(
     String(env.NODE_ENV || '').trim().toLowerCase()
@@ -57,7 +76,12 @@ function normalizePublicBaseUrl(value) {
 
 function resolveImageStorageConfig(env = process.env) {
   const provider = normalizeProvider(env.IMAGE_STORAGE_PROVIDER, env);
+  const mode = env.IMAGE_STORAGE_MODE;
+  if (env.TECHLONG_SAAS_CONTROL_TLS_PORT === '9443' && mode !== SHARED_TENANT_MODE) {
+    throw new Error('IMAGE_STORAGE_MODE must match the SaaS tenant storage binding');
+  }
   if (provider === 'local') {
+    if (mode !== undefined) throw new Error('IMAGE_STORAGE_MODE requires S3 storage');
     return {
       provider,
       bucket: null,
@@ -75,11 +99,22 @@ function resolveImageStorageConfig(env = process.env) {
     throw new Error('AWS_REGION is required when IMAGE_STORAGE_PROVIDER=s3');
   }
 
+  const keyPrefix = resolveTenantImagePrefix(mode, env.SAAS_INSTANCE_ID, env.IMAGE_S3_KEY_PREFIX);
+  const publicBaseUrl = normalizePublicBaseUrl(env.IMAGE_PUBLIC_BASE_URL);
+  if (keyPrefix) {
+    const origin = new URL(publicBaseUrl);
+    if (origin.protocol !== 'https:' || origin.username || origin.password ||
+        origin.pathname !== '/' || origin.search || origin.hash) {
+      throw new Error('IMAGE_PUBLIC_BASE_URL must be an HTTPS origin for the shared bucket');
+    }
+  }
+
   return {
     provider,
     bucket,
     region,
-    publicBaseUrl: normalizePublicBaseUrl(env.IMAGE_PUBLIC_BASE_URL),
+    publicBaseUrl,
+    ...(keyPrefix ? { mode, keyPrefix, instanceId: env.SAAS_INSTANCE_ID } : {}),
   };
 }
 
@@ -143,8 +178,18 @@ function loadS3Sdk() {
 
 function createImageStorage(options = {}) {
   const config = options.config || resolveImageStorageConfig(options.env);
+  const keyPrefix = config.provider === 's3'
+    ? resolveTenantImagePrefix(config.mode, config.instanceId, config.keyPrefix)
+    : null;
   let s3Client = options.s3Client || null;
   let s3Sdk = options.s3Sdk || null;
+
+  function requireTenantProductKey(objectKey) {
+    if (keyPrefix && (typeof objectKey !== 'string' || !objectKey.startsWith(keyPrefix) ||
+        !PRODUCT_IMAGE_KEY.test(objectKey.slice(keyPrefix.length)))) {
+      throw new Error('Product image key is outside the tenant product prefix');
+    }
+  }
 
   function getS3Dependencies() {
     if (config.provider !== 's3') return null;
@@ -158,7 +203,16 @@ function createImageStorage(options = {}) {
     bucket: config.bucket,
     region: config.region,
 
+    keyForUpload(relativeKey) {
+      if (!keyPrefix) return relativeKey;
+      if (typeof relativeKey !== 'string' || !PRODUCT_IMAGE_KEY.test(relativeKey)) {
+        throw new Error('Invalid relative product image key');
+      }
+      return keyPrefix + relativeKey;
+    },
+
     publicUrl(objectKey) {
+      requireTenantProductKey(objectKey);
       return joinPublicUrl(config.publicBaseUrl, objectKey);
     },
 
@@ -166,6 +220,7 @@ function createImageStorage(options = {}) {
       if (config.provider !== 's3') {
         throw new Error('upload() is only available for S3 image storage');
       }
+      requireTenantProductKey(objectKey);
       const dependencies = getS3Dependencies();
       await dependencies.s3Client.send(new dependencies.s3Sdk.PutObjectCommand({
         Bucket: config.bucket,
@@ -179,6 +234,7 @@ function createImageStorage(options = {}) {
 
     async remove(objectKey) {
       if (config.provider !== 's3') return;
+      requireTenantProductKey(objectKey);
       const dependencies = getS3Dependencies();
       await dependencies.s3Client.send(new dependencies.s3Sdk.DeleteObjectCommand({
         Bucket: config.bucket,

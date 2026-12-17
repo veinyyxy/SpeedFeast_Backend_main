@@ -20,6 +20,13 @@ app.set('port', port);
  */
 
 var server = http.createServer(app);
+const { createPrivateControlServer } = require('../services/saas/private-control-server.cjs');
+const control = createPrivateControlServer({ env: process.env, readiness: app.locals.tenantReadiness,
+  loadRouter: () => require('../routes/saas_control.js') });
+if (control) {
+  control.on('error', () => { console.error('Private SaaS control listener failed'); process.exit(1); });
+  control.listen(9443, host);
+}
 
 // Keep polling connections alive beyond the merchant app's 15-second cycle.
 server.keepAliveTimeout = 65 * 1000;

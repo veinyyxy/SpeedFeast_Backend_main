@@ -188,3 +188,27 @@ test('legacy trusted proxy SUCCESS header remains supported', () => {
   );
   assert.equal(nextCalled, true);
 });
+
+test('private management accepts only current execution JWTs over TLS', () => {
+  const instance = 'app-instance-123';
+  const audience = 'speedfeast-instance:' + instance + ':execution:exec_' + '1'.repeat(32);
+  const directEnv = { ...env, TECHLONG_SAAS_CONTROL_TLS_PORT: '9443', SAAS_INSTANCE_ID: instance, SAAS_JWT_AUDIENCE: audience };
+  const config = buildSaasAuthConfig(directEnv);
+  const token = ({ order = audience, tenant = instance, expiry = 60, key = privateKey } = {}) =>
+    jwt.sign({ instance_id: tenant, scope: 'speedfeast:control' }, key, { algorithm: 'RS256',
+      issuer: env.SAAS_JWT_ISSUER, subject: 'saas-operator', audience: order, expiresIn: expiry });
+  const valid = token();
+  assert.equal(verifyControlToken(valid, config).instance_id, instance);
+  const foreignKey = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
+  for (const rejected of [token({ order: audience.slice(0, -1) + '2' }), token({ tenant: 'app-foreign' }),
+    token({ expiry: -1 }), token({ expiry: 61 }), token({ key: foreignKey })]) {
+    assert.throws(() => verifyControlToken(rejected, config));
+  }
+  const authenticate = createSaasAuthMiddleware({ env: directEnv });
+  const request = { headers: { authorization: 'Bearer ' + valid }, socket: { encrypted: false } };
+  const response = { status(value) { assert.equal(value, 401); return this; }, json() {} };
+  authenticate(request, response, () => assert.fail('plaintext must be rejected'));
+  let accepted = false;
+  authenticate({ ...request, socket: { encrypted: true } }, {}, () => { accepted = true; });
+  assert.equal(accepted, true);
+});
